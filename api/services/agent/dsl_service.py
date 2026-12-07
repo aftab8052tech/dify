@@ -1,9 +1,8 @@
-"""Portable Agent package serialization and materialization.
+"""Legacy Agent package materialization in caller-owned DSL transactions.
 
-Agent runtime configuration is split across immutable Soul snapshots and
-workflow-node bindings, while App and Snippet DSLs must be independent of the
-source workspace's database identifiers. This module owns that translation.
-It deliberately excludes stored credentials from portable packages.
+Workflow and standalone package exports live in their dedicated exporters.
+This module retains shared import and inline Agent creation until those write
+transactions are migrated to repositories.
 """
 
 from __future__ import annotations
@@ -41,20 +40,15 @@ from models.agent_soul_state import agent_soul_has_model
 from models.model import App, AppModelConfig, UploadFile
 from models.skill import AgentSkillBinding, AgentSkillBindingSnapshot, Skill
 from models.workflow import Workflow
-from repositories.agent.agent_package_resources import load_package_soul_facts, read_agent_package_source
+from repositories.agent.agent_package_resources import load_package_soul_facts
 from repositories.agent.agent_roster_queries import unique_roster_name
-from repositories.agent.agent_skill_bindings import read_package_workspace_skills
-from repositories.external_agents.workflow_bindings import project_external_bindings
 from repositories.file.upload_file_repository import lock_and_validate_owned_upload_files_in_session
-from services.agent.dependency_service import extract_agent_soul_dependencies
 from services.agent.dsl_entities import (
     AGENT_NODE_JOB_DSL_KEY,
     AGENT_PACKAGE_REF_KEY,
     AgentPackage,
     AgentPackageMetadata,
-    make_portable_agent_package,
 )
-from services.agent.package_resource_exporter import AgentPackageResourceExporter
 from services.agent.package_soul import resolve_package_soul
 from services.agent.roster_service import AgentRosterService
 from services.agent.session_policy import (
@@ -74,95 +68,12 @@ class AgentPackageImportResult(BaseModel):
 
 
 class AgentDslService:
-    """Coordinates portable Agent packages with persisted Agent resources."""
+    """Materialize portable Agent packages and clone inline Agent configurations."""
 
     session: Session
 
     def __init__(self, session: Session) -> None:
         self.session = session
-
-    def export_workflow_packages(
-        self,
-        *,
-        workflow: Workflow,
-        graph: Mapping[str, Any],
-        resource_exporter: AgentPackageResourceExporter | None = None,
-    ) -> tuple[dict[str, Any], dict[str, AgentPackage]]:
-        """Replace owned bindings with portable packages and their saved node policies.
-
-        Preconditions: workflow and graph belong to the admitted export owner.
-        Postconditions: exported modes match persisted jobs; the source graph and
-        its live session resources remain unchanged. Missing bindings fail before
-        a portable package can be returned.
-        """
-
-        portable_graph = project_external_bindings(
-            session=self.session, workflow=workflow, graph=copy.deepcopy(dict(graph)), portable=True
-        )
-        agent_nodes = dict(WorkflowAgentNodeValidator.iter_agent_v2_nodes(portable_graph))
-        if not agent_nodes:
-            return portable_graph, {}
-
-        bindings = self.session.scalars(
-            select(WorkflowAgentNodeBinding).where(
-                WorkflowAgentNodeBinding.tenant_id == workflow.tenant_id,
-                WorkflowAgentNodeBinding.app_id == workflow.app_id,
-                WorkflowAgentNodeBinding.workflow_id == workflow.id,
-                WorkflowAgentNodeBinding.workflow_version == workflow.version,
-                WorkflowAgentNodeBinding.node_id.in_(list(agent_nodes)),
-            )
-        ).all()
-        bindings_by_node = {binding.node_id: binding for binding in bindings}
-        packages: dict[str, AgentPackage] = {}
-        package_refs_by_source: dict[tuple[str, str], str] = {}
-
-        for node_id, raw_node_data in agent_nodes.items():
-            node_data = cast(dict[str, Any], raw_node_data)
-            binding = bindings_by_node.get(node_id)
-            if binding is None or not binding.agent_id or not binding.current_snapshot_id:
-                raise ValueError(f"Workflow Agent node {node_id} has no complete persisted binding.")
-            agent = self._require_agent(tenant_id=workflow.tenant_id, agent_id=binding.agent_id)
-            snapshot = self._require_snapshot(
-                tenant_id=workflow.tenant_id,
-                agent_id=agent.id,
-                snapshot_id=binding.current_snapshot_id,
-            )
-            source_key = (agent.id, snapshot.id)
-            package_ref = package_refs_by_source.get(source_key)
-            if package_ref is None:
-                package_ref = f"agent_{len(packages) + 1}"
-                package_refs_by_source[source_key] = package_ref
-                if resource_exporter is not None:
-                    packages[package_ref] = resource_exporter.collect_package(
-                        source=read_agent_package_source(
-                            self.session,
-                            agent=agent,
-                            soul=AgentSoulConfig.model_validate(snapshot.config_snapshot_dict),
-                            snapshot_id=snapshot.id,
-                        ),
-                        package_ref=package_ref,
-                    )
-                else:
-                    packages[package_ref] = make_portable_agent_package(
-                        agent,
-                        AgentSoulConfig.model_validate(snapshot.config_snapshot_dict),
-                        workspace_skills=read_package_workspace_skills(
-                            self.session,
-                            tenant_id=workflow.tenant_id,
-                            agent_id=agent.id,
-                            snapshot_id=snapshot.id,
-                            include_draft=False,
-                        ),
-                    )
-            node_data["agent_binding"] = {
-                "binding_type": binding.binding_type.value,
-                AGENT_PACKAGE_REF_KEY: package_ref,
-            }
-            node_job = WorkflowNodeJobConfig.model_validate(binding.node_job_config_dict)
-            node_data[AGENT_NODE_JOB_DSL_KEY] = node_job.model_dump(mode="json")
-            apply_workflow_agent_session_policy_to_node_data(node_data=node_data, node_job=node_job)
-
-        return portable_graph, packages
 
     @staticmethod
     def graph_without_package_bindings(graph: Mapping[str, Any]) -> dict[str, Any]:
@@ -380,12 +291,6 @@ class AgentDslService:
         )
         return agent, snapshot
 
-    def extract_package_dependencies(self, packages: Mapping[str, AgentPackage]) -> list[str]:
-        dependencies: list[str] = []
-        for package in packages.values():
-            dependencies.extend(extract_agent_soul_dependencies(package.soul))
-        return dependencies
-
     def _restore_workspace_skill_bindings(
         self,
         *,
@@ -587,12 +492,6 @@ class AgentDslService:
         self.session.add(revision)
         self.session.flush()
         return snapshot
-
-    def _require_agent(self, *, tenant_id: str, agent_id: str) -> Agent:
-        agent = self.session.scalar(select(Agent).where(Agent.tenant_id == tenant_id, Agent.id == agent_id).limit(1))
-        if agent is None:
-            raise ValueError("Agent package source Agent is unavailable.")
-        return agent
 
     def _require_snapshot(self, *, tenant_id: str, agent_id: str, snapshot_id: str | None) -> AgentConfigSnapshot:
         if not snapshot_id:

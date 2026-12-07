@@ -2163,6 +2163,8 @@ source_modules =
     services.agent.package_export_store
     services.agent.roster_package_exporter
     services.agent.package_resource_exporter
+    services.workflow.agent_package_export
+    services.workflow.agent_package_export_contracts
 forbidden_modules =
     controllers
     core.db.session_factory
@@ -2171,8 +2173,22 @@ forbidden_modules =
     models.model
     models.skill
     models.tools
+    models.workflow
     repositories
     sqlalchemy
+allow_indirect_imports = True
+
+[importlinter:contract:workflow-agent-package-export-repository-boundary]
+name = Workflow Agent package persistence depends on detached contracts rather than export implementations
+type = forbidden
+source_modules =
+    repositories.workflow.agent_package_export
+forbidden_modules =
+    services.agent.dsl_service
+    services.agent.roster_service
+    services.agent.roster_package_exporter
+    services.agent.package_resource_exporter
+    services.workflow.agent_package_export
 allow_indirect_imports = True
 
 [importlinter:contract:agent-package-import-service-boundary]

@@ -35,6 +35,8 @@ from models.model import App, AppMode, IconType
 from models.tools import ToolFile
 from models.workflow import Workflow, WorkflowType
 from repositories.agent.agent_roster_queries import unique_roster_name
+from repositories.workflow.agent_package_export import read_workflow_agent_package_source
+from services.agent.dependency_service import extract_package_dependencies
 from services.agent.dsl_entities import (
     AGENT_NODE_JOB_DSL_KEY,
     AGENT_PACKAGE_REF_KEY,
@@ -44,6 +46,7 @@ from services.agent.dsl_entities import (
 )
 from services.agent.dsl_service import AgentDslService, AgentPackageImportResult, is_agent_v2_graph
 from services.entities.dsl_entities import DslImportWarning
+from services.workflow.agent_package_export import export_workflow_agent_packages
 from tests.helpers.unit.model_factories import make_upload_file
 
 
@@ -322,8 +325,16 @@ def test_agent_package_rejects_unknown_schema_version() -> None:
         AgentPackage.model_validate(package)
 
 
-def test_export_workflow_packages_deduplicates_shared_agent(sqlite_session: Session) -> None:
-    graph = {"nodes": [_agent_node("node-1"), _agent_node("node-2")], "edges": []}
+def test_export_workflow_packages_deduplicates_exact_pins_of_shared_agent(sqlite_session: Session) -> None:
+    """Saved historical pins determine package identity; the original graph stays unchanged."""
+    pins = {"node-1": "snapshot-2", "node-2": "snapshot-1", "node-3": "snapshot-2"}
+    graph = {"nodes": [_agent_node(node_id) for node_id in pins], "edges": []}
+    agent = _agent()
+    agent.active_config_snapshot_id = "snapshot-3"
+    snapshots = [
+        _snapshot(snapshot_id=f"snapshot-{version}", version=version, soul=AgentSoulConfig(config_note=note))
+        for version, note in [(1, "old"), (2, "pinned"), (3, "active")]
+    ]
     bindings = [
         WorkflowAgentNodeBinding(
             id=f"binding-{node_id}",
@@ -333,35 +344,108 @@ def test_export_workflow_packages_deduplicates_shared_agent(sqlite_session: Sess
             workflow_version=Workflow.VERSION_DRAFT,
             node_id=node_id,
             agent_id="agent-1",
-            current_snapshot_id="snapshot-1",
+            current_snapshot_id=snapshot_id,
             binding_type=WorkflowAgentBindingType.ROSTER_AGENT,
             node_job_config={"workflow_prompt": node_id},
             created_by="account-1",
         )
-        for node_id in ("node-1", "node-2")
+        for node_id, snapshot_id in pins.items()
+    ]
+    sqlite_session.add_all([agent, *snapshots, *bindings])
+    sqlite_session.commit()
+
+    source = read_workflow_agent_package_source(sqlite_session, workflow=_workflow(), graph=graph, include_assets=False)
+    # Assembly consumes detached values; it does not need the ORM rows or a live Session.
+    sqlite_session.close()
+    portable_graph, packages = export_workflow_agent_packages(source, resource_exporter=None)
+
+    assert list(packages) == ["agent_1", "agent_2"]
+    assert packages["agent_1"].soul.config_note == "pinned"
+    assert packages["agent_2"].soul.config_note == "old"
+    for node, package_ref in zip(portable_graph["nodes"], ["agent_1", "agent_2", "agent_1"], strict=True):
+        assert node["data"]["agent_binding"] == {
+            "binding_type": WorkflowAgentBindingType.ROSTER_AGENT.value,
+            AGENT_PACKAGE_REF_KEY: package_ref,
+        }
+        assert node["data"][AGENT_NODE_JOB_DSL_KEY]["workflow_prompt"] == node["id"]
+    assert graph == {"nodes": [_agent_node(node_id) for node_id in pins], "edges": []}
+    assert source.graph == graph
+
+
+def test_export_workflow_packages_rejects_binding_outside_workflow_scope(sqlite_session: Session) -> None:
+    """Bindings outside the admitted owner chain cannot satisfy a native node's pin."""
+    bindings = [
+        WorkflowAgentNodeBinding(
+            tenant_id=tenant_id,
+            app_id=app_id,
+            workflow_id=workflow_id,
+            workflow_version=workflow_version,
+            node_id="node-1",
+            agent_id="agent-1",
+            current_snapshot_id="snapshot-1",
+            binding_type=WorkflowAgentBindingType.ROSTER_AGENT,
+            node_job_config=WorkflowNodeJobConfig(),
+        )
+        for tenant_id, app_id, workflow_id, workflow_version in [
+            ("tenant-2", "app-1", "workflow-1", Workflow.VERSION_DRAFT),
+            ("tenant-1", "app-2", "workflow-1", Workflow.VERSION_DRAFT),
+            ("tenant-1", "app-1", "workflow-2", Workflow.VERSION_DRAFT),
+            ("tenant-1", "app-1", "workflow-1", "published"),
+        ]
     ]
     sqlite_session.add_all([_agent(), _snapshot(), *bindings])
     sqlite_session.commit()
 
-    portable_graph, packages = AgentDslService(sqlite_session).export_workflow_packages(
-        workflow=_workflow(),
-        graph=graph,
-    )
-
-    assert list(packages) == ["agent_1"]
-    for node in portable_graph["nodes"]:
-        assert node["data"]["agent_binding"] == {
-            "binding_type": WorkflowAgentBindingType.ROSTER_AGENT.value,
-            AGENT_PACKAGE_REF_KEY: "agent_1",
-        }
-        assert node["data"][AGENT_NODE_JOB_DSL_KEY]["workflow_prompt"] == node["id"]
-
-
-def test_export_workflow_packages_rejects_incomplete_binding(sqlite_session: Session) -> None:
     with pytest.raises(ValueError, match="no complete persisted binding"):
-        AgentDslService(sqlite_session).export_workflow_packages(
+        read_workflow_agent_package_source(
+            sqlite_session,
             workflow=_workflow(),
             graph={"nodes": [_agent_node("node-1")], "edges": []},
+            include_assets=False,
+        )
+
+
+@pytest.mark.parametrize(
+    ("foreign_row", "expected_error"),
+    [
+        ("agent_tenant", "source Agent is unavailable"),
+        ("snapshot_tenant", "source snapshot is unavailable"),
+        ("snapshot_agent", "source snapshot is unavailable"),
+    ],
+)
+def test_export_workflow_packages_rejects_foreign_pinned_source(
+    sqlite_session: Session, foreign_row: str, expected_error: str
+) -> None:
+    """An owned binding must resolve its Agent and exact Agent-owned snapshot in the same tenant."""
+    agent = _agent()
+    snapshot = _snapshot()
+    if foreign_row == "agent_tenant":
+        agent.tenant_id = "tenant-2"
+    elif foreign_row == "snapshot_tenant":
+        snapshot.tenant_id = "tenant-2"
+    else:
+        snapshot.agent_id = "agent-2"
+        sqlite_session.add(_agent(agent_id="agent-2", name="Another Agent"))
+    binding = WorkflowAgentNodeBinding(
+        tenant_id="tenant-1",
+        app_id="app-1",
+        workflow_id="workflow-1",
+        workflow_version=Workflow.VERSION_DRAFT,
+        node_id="node-1",
+        agent_id=agent.id,
+        current_snapshot_id=snapshot.id,
+        binding_type=WorkflowAgentBindingType.ROSTER_AGENT,
+        node_job_config=WorkflowNodeJobConfig(),
+    )
+    sqlite_session.add_all([agent, snapshot, binding])
+    sqlite_session.commit()
+
+    with pytest.raises(ValueError, match=expected_error):
+        read_workflow_agent_package_source(
+            sqlite_session,
+            workflow=_workflow(),
+            graph={"nodes": [_agent_node("node-1")], "edges": []},
+            include_assets=False,
         )
 
 
@@ -385,8 +469,11 @@ def test_workflow_package_roundtrip_preserves_mode_with_a_destination_generation
     account = _account()
     sqlite_session.add_all([_app(mode=AppMode.ADVANCED_CHAT), account, _agent(), _snapshot(), binding])
     sqlite_session.commit()
+    export_source = read_workflow_agent_package_source(
+        sqlite_session, workflow=source, graph=graph, include_assets=False
+    )
+    portable_graph, packages = export_workflow_agent_packages(export_source, resource_exporter=None)
     service = AgentDslService(sqlite_session)
-    portable_graph, packages = service.export_workflow_packages(workflow=source, graph=graph)
     portable_node = portable_graph["nodes"][0]["data"]
     assert portable_node["continue_agent_session"] is False
     assert portable_node[AGENT_NODE_JOB_DSL_KEY]["continue_agent_session"] is False
@@ -644,7 +731,7 @@ def test_clone_inline_binding_copies_soul(unbound_session: Session) -> None:
 
 
 def test_extract_package_dependencies_covers_models_features_tools_and_knowledge(
-    monkeypatch: pytest.MonkeyPatch, unbound_session: Session
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     model_dependency = Mock(side_effect=lambda provider: f"model:{provider}")
     tool_dependency = Mock(side_effect=lambda provider: f"tool:{provider}")
@@ -738,9 +825,7 @@ def test_extract_package_dependencies_covers_models_features_tools_and_knowledge
         }
     )
 
-    dependencies = AgentDslService(unbound_session).extract_package_dependencies(
-        {"agent_1": make_portable_agent_package(_agent(), soul)}
-    )
+    dependencies = extract_package_dependencies({"agent_1": make_portable_agent_package(_agent(), soul)})
 
     assert dependencies == [
         "model:provider/model",
@@ -755,7 +840,7 @@ def test_extract_package_dependencies_covers_models_features_tools_and_knowledge
 
 
 def test_extract_package_dependencies_ignores_inactive_knowledge_models(
-    monkeypatch: pytest.MonkeyPatch, unbound_session: Session
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     model_dependency = Mock(side_effect=lambda provider: f"model:{provider}")
     monkeypatch.setattr(
@@ -802,9 +887,7 @@ def test_extract_package_dependencies_ignores_inactive_knowledge_models(
         }
     )
 
-    dependencies = AgentDslService(unbound_session).extract_package_dependencies(
-        {"agent_1": make_portable_agent_package(_agent(), soul)}
-    )
+    dependencies = extract_package_dependencies({"agent_1": make_portable_agent_package(_agent(), soul)})
 
     assert dependencies == []
     model_dependency.assert_not_called()
@@ -1039,16 +1122,13 @@ def test_unique_roster_name_uses_first_available_suffix(sqlite_session: Session)
     assert result == "Agent import 2"
 
 
-def test_require_helpers_and_graph_detection(sqlite_session: Session) -> None:
+def test_require_snapshot_and_graph_detection(sqlite_session: Session) -> None:
     agent = _agent()
     snapshot = _snapshot()
     sqlite_session.add_all([agent, snapshot])
     sqlite_session.commit()
     service = AgentDslService(sqlite_session)
 
-    assert service._require_agent(tenant_id="tenant-1", agent_id="agent-1") is agent
-    with pytest.raises(ValueError, match="source Agent"):
-        service._require_agent(tenant_id="tenant-1", agent_id="missing")
     with pytest.raises(ValueError, match="source snapshot"):
         service._require_snapshot(tenant_id="tenant-1", agent_id="agent-1", snapshot_id=None)
     assert service._require_snapshot(tenant_id="tenant-1", agent_id="agent-1", snapshot_id="snapshot-1") is snapshot

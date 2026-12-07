@@ -1192,10 +1192,6 @@ def test_workflow_export_filters_test_credentials_but_keeps_personal_requirement
     )
     monkeypatch.setattr(AppDslService, "_load_export_workflow", lambda *_args, **_kwargs: workflow)
     monkeypatch.setattr(AppDslService, "_extract_dependencies_from_workflow", lambda *_args, **_kwargs: [])
-    monkeypatch.setattr(
-        "services.app_dsl_service.AgentDslService.export_workflow_packages",
-        lambda _self, **kwargs: (kwargs["graph"], {}),
-    )
     exported: dict[str, object] = {}
 
     AppDslService._append_workflow_export_data(

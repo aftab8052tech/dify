@@ -60,7 +60,8 @@ from models.workflow import Workflow
 from repositories.agent.agent_package_resources import read_agent_app_yaml_source
 from repositories.external_agents.workflow_bindings import _target
 from repositories.file.upload_file_repository import lock_and_validate_owned_upload_files_in_session
-from services.agent.dependency_service import extract_agent_soul_dependencies
+from repositories.workflow.agent_package_export import read_workflow_agent_package_source
+from services.agent.dependency_service import extract_agent_soul_dependencies, extract_package_dependencies
 from services.agent.dsl_entities import AGENT_NODE_JOB_DSL_KEY, AgentPackage, make_agent_yaml_dsl
 from services.agent.dsl_service import AgentDslService, is_agent_v2_graph
 from services.agent.errors import AgentNotFoundError, AgentVersionNotFoundError
@@ -102,6 +103,7 @@ from services.icon_configuration import (
 )
 from services.knowledge_fs.knowledge_retrieval_v2.validation import missing_control_space_ids
 from services.plugin.dependencies_analysis import DependenciesAnalysisService
+from services.workflow.agent_package_export import export_workflow_agent_packages
 from services.workflow.graph_diff import draft_token
 from services.workflow_draft_variable_service import WorkflowDraftVariableService
 from services.workflow_service import WorkflowService
@@ -1224,11 +1226,13 @@ class AppDslService:
             if reference_nodes
             else graph
         )
-        graph, agent_packages = AgentDslService(session).export_workflow_packages(
+        source = read_workflow_agent_package_source(
+            session,
             workflow=workflow,
             graph=graph_for_packages,
-            resource_exporter=resource_exporter,
+            include_assets=resource_exporter is not None,
         )
+        graph, agent_packages = export_workflow_agent_packages(source, resource_exporter=resource_exporter)
         if reference_nodes:
             packaged_nodes = {node["id"]: node for node in graph["nodes"]}
             graph["nodes"] = [
@@ -1271,7 +1275,7 @@ class AppDslService:
 
         export_data["workflow"] = workflow_dict
         dependencies = cls._extract_dependencies_from_workflow(workflow)
-        dependencies.extend(AgentDslService(session).extract_package_dependencies(agent_packages))
+        dependencies.extend(extract_package_dependencies(agent_packages))
         if agent_packages:
             export_data["agent_packages"] = {
                 key: package.model_dump(mode="json") for key, package in agent_packages.items()

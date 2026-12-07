@@ -20,6 +20,8 @@ from models import Account
 from models.snippet import CustomizedSnippet, SnippetType
 from models.workflow import Workflow
 from repositories.file.upload_file_repository import lock_and_validate_owned_upload_files_in_session
+from repositories.workflow.agent_package_export import read_workflow_agent_package_source
+from services.agent.dependency_service import extract_package_dependencies
 from services.agent.dsl_service import AgentDslService
 from services.agent.retirement_service import WorkflowAgentRetirementService
 from services.agent.workflow_publish_service import WorkflowAgentPublishService
@@ -34,6 +36,7 @@ from services.entities.dsl_entities import (
 )
 from services.plugin.dependencies_analysis import DependenciesAnalysisService
 from services.snippet_service import SNIPPET_FORBIDDEN_NODE_TYPES, SnippetService, snippet_image_upload_file_id
+from services.workflow.agent_package_export import export_workflow_agent_packages
 
 logger = logging.getLogger(__name__)
 
@@ -564,10 +567,10 @@ class SnippetDslService:
         Append workflow export data
         """
         workflow_dict = workflow.to_dict(include_secret=include_secret)
-        graph, agent_packages = AgentDslService(self._session).export_workflow_packages(
-            workflow=workflow,
-            graph=workflow_dict.get("graph", {}),
+        source = read_workflow_agent_package_source(
+            self._session, workflow=workflow, graph=workflow_dict.get("graph", {}), include_assets=False
         )
+        graph, agent_packages = export_workflow_agent_packages(source)
         workflow_dict["graph"] = graph
         # Filter workspace related data from nodes
         workflow_dict["environment_variables"] = []
@@ -594,7 +597,7 @@ class SnippetDslService:
 
         export_data["workflow"] = workflow_dict
         dependencies = self._extract_dependencies_from_workflow(workflow)
-        dependencies.extend(AgentDslService(self._session).extract_package_dependencies(agent_packages))
+        dependencies.extend(extract_package_dependencies(agent_packages))
         if agent_packages:
             export_data["agent_packages"] = {
                 key: package.model_dump(mode="json") for key, package in agent_packages.items()
